@@ -1,3 +1,4 @@
+
 from rag.document_loader import extract_text
 from rag.chunker import create_chunks
 from rag.embeddings import EmbeddingModel
@@ -10,12 +11,17 @@ from rag.generator import AnswerGenerator
 
 class RAGPipeline:
 
+    MAX_HISTORY = 20
+
     def __init__(self, file_paths):
 
         print("\nInitializing RAG Pipeline...\n")
 
-        if isinstance(file_paths, str):
+        if isinstance(file_paths, (str, bytes)):
             file_paths = [file_paths]
+
+        if not file_paths:
+            raise ValueError("Please provide at least one document.")
 
         all_chunks = []
 
@@ -28,17 +34,18 @@ class RAGPipeline:
             chunks = create_chunks(pages)
 
             for chunk in chunks:
-
-                chunk["source"] = file_path
+                chunk["source"] = str(file_path)
 
             all_chunks.extend(chunks)
 
         self.chunks = all_chunks
 
-        print(
-            "Total chunks created:",
-            len(self.chunks)
-        )
+        if not self.chunks:
+            raise ValueError(
+                "No readable text found in the uploaded documents."
+            )
+
+        print("Total chunks created:", len(self.chunks))
 
         self.embedding_model = EmbeddingModel()
 
@@ -47,9 +54,10 @@ class RAGPipeline:
             for chunk in self.chunks
         ]
 
-        embeddings = self.embedding_model.encode(
-            texts
-        )
+        embeddings = self.embedding_model.encode(texts)
+
+        if embeddings is None or len(embeddings) == 0:
+            raise ValueError("Unable to generate document embeddings.")
 
         self.vector_store = FAISSVectorStore(
             embeddings.shape[1]
@@ -60,9 +68,7 @@ class RAGPipeline:
             self.chunks
         )
 
-        self.bm25 = BM25Retriever(
-            self.chunks
-        )
+        self.bm25 = BM25Retriever(self.chunks)
 
         self.hybrid = HybridRetriever(
             self.vector_store,
@@ -73,14 +79,19 @@ class RAGPipeline:
 
         self.generator = AnswerGenerator()
 
-        # Conversation history
         self.chat_history = []
 
-        print(
-            "\nRAG Pipeline initialized successfully.\n"
-        )
+        print("\nRAG Pipeline initialized successfully.\n")
 
     def ask(self, question, top_k=5):
+
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("Question cannot be empty.")
+
+        if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k <= 0:
+            raise ValueError("top_k must be a positive integer.")
+
+        question = question.strip()
 
         # Build contextual query
         contextual_query = question
@@ -104,10 +115,13 @@ class RAGPipeline:
                 + question
             )
 
-        # Query embedding
+        # Generate query embedding
         query_embedding = self.embedding_model.encode(
             [contextual_query]
         )
+
+        if query_embedding is None or len(query_embedding) == 0:
+            raise ValueError("Unable to generate query embedding.")
 
         # Hybrid retrieval
         candidates = self.hybrid.search(
@@ -120,7 +134,7 @@ class RAGPipeline:
         reranked = self.reranker.rerank(
             question,
             candidates,
-            top_k=3
+            top_k=min(3, top_k)
         )
 
         # Generate answer
@@ -129,18 +143,19 @@ class RAGPipeline:
             reranked
         )
 
-        # Save conversation
+        # Save conversation history
         self.chat_history.append({
             "question": question,
             "answer": response["answer"]
         })
+
+        # Keep only the latest conversations
+        self.chat_history = self.chat_history[-self.MAX_HISTORY:]
 
         return {
             "question": question,
             "answer": response["answer"],
             "sources": response["sources"],
             "retrieved_chunks": reranked,
-            "chat_history_length": len(
-                self.chat_history
-            )
+            "chat_history_length": len(self.chat_history)
         }
